@@ -136,6 +136,14 @@ describe("CIGAM / IntegraWay mapping", () => {
     expect(vehicle).toMatchObject({ placa: "JIU9241", cpfMotorista: "12345678909", nomeMotorista: "João da Silva" });
   });
 
+  it("drops a CNPJ sent as cpfMotorista instead of failing the route", () => {
+    const withCnpj = { ...detalhes, veiculosRoteirizacao: [{ ...detalhes.veiculosRoteirizacao[0], cpfMotorista: "11.652.819/0001-50", nomeMotorista: "Transportadora X" }] };
+    const vehicle = mapCargaDetalhesToRouting(withCnpj).veiculosRoteirizacao[0];
+    expect(vehicle).toMatchObject({ placa: "JIU9241", codigoMotorista: 2727 });
+    expect(vehicle).not.toHaveProperty("cpfMotorista");
+    expect(vehicle).not.toHaveProperty("nomeMotorista");
+  });
+
   it("omits nomeMotorista when there is no CPF", () => {
     const withName = { ...detalhes, veiculosRoteirizacao: [{ ...detalhes.veiculosRoteirizacao[0], nomeMotorista: "João" }] };
     expect(mapCargaDetalhesToRouting(withName).veiculosRoteirizacao[0]).not.toHaveProperty("nomeMotorista");

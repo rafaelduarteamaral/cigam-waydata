@@ -209,7 +209,10 @@ export function mapCargaDetalhesToRouting(row: AsmxRecord, externalCode = 0): Wa
     const clients = uniqueClients(remessas.map((item) => item.codigoCliente));
     if (clients.length > 199) throw new Error("A roteirização excede 199 clientes únicos por veículo");
     const driver = Number.parseInt(String(record.codigoMotorista ?? ""), 10);
-    const cpfMotorista = stringValue(record.cpfMotorista)?.replace(/\D/g, "");
+    const cpfDigits = stringValue(record.cpfMotorista)?.replace(/\D/g, "");
+    // O CIGAM às vezes traz CNPJ (14 dígitos) no lugar do CPF do motorista. Um documento
+    // inválido não pode derrubar o ciclo inteiro: a carga segue sem cpf/nome do motorista.
+    const cpfMotorista = cpfDigits?.length === 11 ? cpfDigits : undefined;
     const nomeMotorista = stringValue(record.nomeMotorista);
     vehicles.push({
       ...(stringValue(record.placa) ? { placa: stringValue(record.placa) } : {}),
