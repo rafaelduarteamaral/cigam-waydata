@@ -248,8 +248,15 @@ export class IntegrationWorker {
     const to = new Date();
     const from = new Date(to.getTime() - (days - 1) * 86_400_000);
     const pending = new Set(await this.dependencies.store.readPendingReceiptRoutes());
+    // Bound historical retries; keep recent covers fully scanned on every cycle.
+    // Rotate durably before I/O so restarts cannot starve the end of the queue.
+    const retryBatch = [...pending].slice(0, 100);
+    for (const code of retryBatch) { pending.delete(code); pending.add(code); }
+    await this.dependencies.store.writePendingReceiptRoutes([...pending]);
+    await this.log({ correlationId: `RECEIPT_SCAN_START:${randomUUID()}`, status: "SUCCESS", entity: "SYSTEM", operation: "READ",
+      direction: "WAYDATA_TO_CIGAM", message: `Consulta de canhotos iniciada: todas as capas de ${toAsmxDate(from)} a ${toAsmxDate(to)} e lote de ${retryBatch.length} entre ${pending.size} rota(s) pendente(s).` });
     // Always fetch every cover in the window, including routes already completed.
-    const results = await this.dependencies.wayData!.listDeliveryResults(toAsmxDate(from), toAsmxDate(to), [...pending], async (code, error) => {
+    const results = await this.dependencies.wayData!.listDeliveryResults(toAsmxDate(from), toAsmxDate(to), retryBatch, async (code, error) => {
       pending.add(code);
       const classified = classifyHttpError(error);
       await this.log({ correlationId: `RECEIPT_SCAN:${code}`, status: "ERROR", entity: "ROUTE", operation: "READ",

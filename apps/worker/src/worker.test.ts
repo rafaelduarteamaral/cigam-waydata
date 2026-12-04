@@ -16,6 +16,23 @@ const route: CigamRoute = {
 };
 
 describe("IntegrationWorker", () => {
+  it("rotates historical receipts in bounded batches across restarts without dropping pending routes", async () => {
+    const store = new JsonlStore(await mkdtemp(path.join(os.tmpdir(), "worker-receipt-batches-")));
+    const codes = Array.from({ length: 5962 }, (_, index) => String(index + 1));
+    await store.writePendingReceiptRoutes(codes);
+    const cigam = { listPendingRoutes: vi.fn().mockResolvedValue([]) };
+    const wayData = { listDeliveryResults: vi.fn().mockResolvedValue([]) };
+    for (let cycle = 0; cycle < 3; cycle++) {
+      await new IntegrationWorker({ store, enabled: true, cigam: cigam as never, wayData: wayData as never }).runCycle();
+      expect(wayData.listDeliveryResults.mock.calls[cycle]?.[2]).toEqual(codes.slice(cycle * 100, (cycle + 1) * 100));
+    }
+    const remaining = await store.readPendingReceiptRoutes();
+    expect(remaining).toHaveLength(5962);
+    expect(new Set(remaining)).toEqual(new Set(codes));
+    expect(cigam.listPendingRoutes).toHaveBeenCalledTimes(3);
+    expect((await store.readLogs("0000-01-01", "9999-12-31")).filter(event => event.correlationId.startsWith("RECEIPT_SCAN_START:"))).toHaveLength(3);
+  });
+
   it.each(["new", "recorded", "missing", "rejected"])("reprocesses an integrated shipment's execution route and all NFs (%s receipt)", async (state) => {
     const store = new JsonlStore(await mkdtemp(path.join(os.tmpdir(), "worker-shipment-receipts-")));
     const correlationId = "ROUTE:PANEBRAS:41561";
