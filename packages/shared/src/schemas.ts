@@ -63,6 +63,7 @@ export const logEventSchema = z.object({
   message: z.string().max(2_000),
   externalCode: z.union([z.string(), z.number()]).optional(),
   errorCode: z.string().optional(),
+  guidance: z.string().max(600).optional(),
   // Corpo sanitizado da tentativa que falhou. Nunca contém cabeçalhos ou tokens.
   requestPayload: z.unknown().optional(),
 });

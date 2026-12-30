@@ -1,5 +1,23 @@
 export * from "./schemas";
+export * from "./failures";
 export * from "./mapping";
+
+// Preserve input order. Keep the cycle lock until every in-flight task settles.
+export async function mapLimited<T, R>(items: readonly T[], limit: number, action: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const output: R[] = [];
+  let next = 0;
+  let failed = false;
+  const jobs = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (!failed && next < items.length) {
+      const index = next++;
+      try { output[index] = await action(items[index]!, index); }
+      catch (error) { failed = true; throw error; }
+    }
+  });
+  const rejection = (await Promise.allSettled(jobs)).find(result => result.status === "rejected");
+  if (rejection) throw rejection.reason;
+  return output;
+}
 
 const sensitiveKeys = /authorization|token|password|secret|cookie|base64|binary|receiptData|anexos/i;
 const jwtPattern = /\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b/g;

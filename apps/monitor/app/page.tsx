@@ -3,6 +3,7 @@ import { JsonlStore } from "@cigam-waydata/file-logger";
 import { redirect } from "next/navigation";
 import { hasMonitorSession, isMonitorLoginEnabled } from "./auth";
 import { Dashboard } from "./dashboard";
+import { forMonitor } from "./for-monitor";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +20,6 @@ export default async function Home() {
   if (isMonitorLoginEnabled() && !await hasMonitorSession()) redirect("/login");
   const store = new JsonlStore(path.resolve(/* turbopackIgnore: true */ process.env.DATA_DIRECTORY ?? "../../data"));
   const today = dateKey(new Date());
-  const events = await store.readLogs(today, today);
-  const health = await store.readHealth();
-  return <Dashboard initialEvents={events} initialHealth={health} today={today} />;
+  const [events, health] = await Promise.all([store.readLogs(today, today).catch(() => null), store.readHealth()]);
+  return <Dashboard initialEvents={events?.map(forMonitor) ?? []} logsUnavailable={events === null} initialHealth={health} today={today} />;
 }

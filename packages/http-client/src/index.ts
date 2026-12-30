@@ -22,10 +22,10 @@ export interface ClassifiedHttpError {
 
 function summarizeBody(body: unknown): string {
   if (body == null) return "";
-  if (typeof body === "string") return body.trim().slice(0, 180);
+  if (typeof body === "string") return body.trim().startsWith("<") ? "" : body.trim().slice(0, 180);
   if (typeof body === "object") {
     const record = body as Record<string, unknown>;
-    const detail = record.message ?? record.mensagem ?? record.error ?? record.detail ?? record.title;
+    const detail = record.message ?? record.Message ?? record.mensagem ?? record.Mensagem ?? record.error ?? record.detail ?? record.title;
     if (typeof detail === "string" && detail.trim()) {
       const errors = record.errors;
       if (errors && typeof errors === "object" && !Array.isArray(errors)) {
@@ -39,19 +39,33 @@ function summarizeBody(body: unknown): string {
   return "";
 }
 
+function invalidFields(issues: unknown[]): string {
+  // Log field names and constraints, not rejected values.
+  const reasons = issues.slice(0, 3).map(raw => {
+    const issue = (raw ?? {}) as Record<string, unknown>;
+    const field = (Array.isArray(issue.path) && issue.path.join(".")) || "registro";
+    if (issue.code === "custom" && typeof issue.message === "string") return issue.message;
+    if (issue.code === "too_small" && issue.minimum === 1 && issue.origin !== "number") return `${field} é obrigatório`;
+    if (issue.code === "too_small") return `${field} está abaixo do mínimo de ${issue.minimum}`;
+    if (issue.code === "too_big") return `${field} ultrapassa o máximo de ${issue.maximum}`;
+    return `${field} está ausente ou tem formato inválido`;
+  });
+  return reasons.join(". ") || "Confira os campos obrigatórios.";
+}
+
 export function classifyHttpError(error: unknown): ClassifiedHttpError {
   const status = error && typeof error === "object" && "status" in error && typeof (error as { status: unknown }).status === "number"
     ? (error as { status: number }).status
     : undefined;
   const body = error && typeof error === "object" && "body" in error ? (error as { body: unknown }).body : undefined;
   const endpoint = error && typeof error === "object" && "endpoint" in error && typeof (error as { endpoint: unknown }).endpoint === "string"
-    ? (error as { endpoint: string }).endpoint
+    ? (error as { endpoint: string }).endpoint.split(/[?#]/)[0]?.replace(/(https?:\/\/)[^/]*@/i, "$1")
     : undefined;
   if (status != null) {
     const detail = summarizeBody(body);
     const suffix = detail ? `: ${detail}` : "";
-    if (status === 400) return { kind: "VALIDATION", retryable: false, httpStatus: 400, message: `Validação recusada${suffix}` };
-    if (status === 401 || status === 403) return { kind: "AUTH", retryable: false, httpStatus: status, message: `Autenticação recusada HTTP ${status}` };
+    if (status === 400 || status === 422) return { kind: "VALIDATION", retryable: false, httpStatus: status, message: `Validação recusada${suffix}` };
+    if (status === 401 || status === 403) return { kind: "AUTH", retryable: false, httpStatus: status, message: status === 401 ? "A API recusou a credencial (HTTP 401)." : "A API negou acesso a esta operação (HTTP 403)." };
     if (status === 404) return { kind: "NOT_FOUND", retryable: false, httpStatus: 404, message: `Recurso não encontrado${suffix || (endpoint ? ` em ${endpoint}` : "")}` };
     if (status === 409) return { kind: "CONFLICT", retryable: false, httpStatus: 409, message: `Conflito ou duplicidade${suffix}` };
     if (status === 429) return { kind: "RATE_LIMIT", retryable: true, httpStatus: 429, message: "Limite de requisições atingido" };
@@ -59,10 +73,30 @@ export function classifyHttpError(error: unknown): ClassifiedHttpError {
     const where = endpoint ? ` em ${endpoint}` : "";
     return { kind: "UNKNOWN", retryable: false, httpStatus: status, message: `HTTP ${status}${suffix}${where}` };
   }
-  if (error instanceof Error && (error.name === "AbortError" || error.message.startsWith("Timeout"))) {
-    return { kind: "SERVER", retryable: true, message: error.message };
+  if (error instanceof Error && "issues" in error && Array.isArray(error.issues)) {
+    return { kind: "VALIDATION", retryable: false, message: invalidFields(error.issues) };
   }
-  return { kind: "UNKNOWN", retryable: false, message: error instanceof Error ? error.message : "Falha desconhecida" };
+  if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError" || error.message.startsWith("Timeout"))) {
+    return { kind: "SERVER", retryable: true, message: "O tempo de espera pela resposta da API se esgotou." };
+  }
+  if (error instanceof Error) {
+    const cause = (error.cause ?? error) as { code?: string };
+    const reasons: Record<string, string> = {
+      ENOTFOUND: "Não foi possível localizar o servidor pelo nome. Verifique o endereço e o DNS.",
+      ECONNREFUSED: "O servidor recusou a conexão. Confira se o serviço está ativo.",
+      ECONNRESET: "A conexão foi interrompida antes de receber a resposta.",
+      ETIMEDOUT: "O servidor não respondeu dentro do prazo.",
+      UND_ERR_CONNECT_TIMEOUT: "O tempo para estabelecer a conexão se esgotou.",
+      CERT_HAS_EXPIRED: "O certificado HTTPS do servidor expirou.",
+      ENOSPC: "O servidor ficou sem espaço para gravar os dados da integração.",
+      EACCES: "O serviço não tem permissão para acessar os arquivos da integração.",
+    };
+    const reason = cause.code && Object.hasOwn(reasons, cause.code) ? reasons[cause.code] : undefined;
+    if (reason) return { kind: "UNKNOWN", retryable: false, message: reason };
+    if (error.message === "fetch failed") return { kind: "UNKNOWN", retryable: false, message: "A conexão com a API falhou. Confira a rede e a disponibilidade do serviço." };
+    if (error.message.trim()) return { kind: "UNKNOWN", retryable: false, message: error.message };
+  }
+  return { kind: "UNKNOWN", retryable: false, message: "A operação falhou sem informar o motivo." };
 }
 
 export interface HttpClientOptions {

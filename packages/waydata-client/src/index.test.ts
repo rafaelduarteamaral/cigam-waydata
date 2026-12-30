@@ -4,6 +4,34 @@ import { WayDataClient } from "./index";
 afterEach(() => vi.unstubAllGlobals());
 
 describe("WayDataClient", () => {
+  it("continua com capas válidas, sem duplicar consultas ou exceder o limite", async () => {
+    const client = new WayDataClient({ baseUrl: "https://waydata.test", token: "test", scanConcurrency: 2 });
+    let active = 0, peak = 0;
+    vi.spyOn(client, "listRouteCovers").mockResolvedValue([{ codigo: 3 }, { codigo: 1 }, {}, { codigo: 2 }]);
+    const get = vi.spyOn(client, "getRoute").mockImplementation(async code => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, +code === 1 ? 20 : 1));
+      active--;
+      return { codigo: code, entregas: [{ pedidos: [{ nfe: code, codigo: code }] }] };
+    });
+    const results = await client.listDeliveryResults("2026-12-30", "2026-12-30", ["1"], vi.fn());
+    expect(results.map(item => item.routeCode)).toEqual(["1", "3", "2"]);
+    expect(client.lastDeliveryScan?.invalidCovers).toBe(1);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(peak).toBe(2);
+  });
+
+  it("libera a fila de downloads após um tempo limite", async () => {
+    const client = new WayDataClient({ baseUrl: "https://waydata.test", token: "test", timeoutMs: 15, maxConcurrentDownloads: 1 });
+    const fetch = vi.fn((_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(init.signal.reason));
+    }));
+    vi.stubGlobal("fetch", fetch);
+    const results = await Promise.allSettled([1, 2].map(n => client.downloadReceipt(`https://waydata.test/${n}`)));
+    expect(results).toMatchObject([{ reason: { name: "TimeoutError" } }, { reason: { name: "TimeoutError" } }]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps scanning today's covers when an older pending route fails", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify([{ codigo: 5445535 }]), { status: 200 }))

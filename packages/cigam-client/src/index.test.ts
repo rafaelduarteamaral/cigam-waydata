@@ -4,6 +4,61 @@ import { CigamClient } from "./index";
 afterEach(() => vi.unstubAllGlobals());
 
 describe("CigamClient ASMX", () => {
+  const asmx = () => new CigamClient({ baseUrl: "https://cigam.test", token: "test", maxRetries: 0, asmx: { unit: "001" } });
+
+  it("limita a paginação a duas consultas e mantém a ordem mesmo com respostas invertidas", async () => {
+    let active = 0, peak = 0;
+    const finished: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      const page = Number(JSON.parse(init.body).filtros.Pagina);
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, page === 2 ? 25 : 1));
+      active--;
+      finished.push(page);
+      return Response.json({ d: [{ Paginas: 5, codigoRoteirizacao: page }] });
+    }));
+    const routes = await asmx().listPendingRoutes(undefined, { concurrency: 8 });
+    expect(peak).toBe(2);
+    expect(finished.slice(0, 2)).toEqual([1, 3]);
+    expect(routes.map(route => route.id)).toEqual(["1", "2", "3", "4", "5"]);
+  });
+
+  it.each([null, { mensagem: "ERRO: consulta indisponível" }])("recusa uma página incompleta ou com rejeição de negócio (%#)", async row => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ d: [{ Paginas: 2, codigoRoteirizacao: 1 }] }))
+      .mockResolvedValueOnce(Response.json({ d: row ? [row] : [] }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(asmx().listPendingRoutes()).rejects.toThrow("página 2");
+  });
+
+  it("isola uma remessa inválida sem bloquear outra da mesma página", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ d: [
+      { codigoRoteirizacao: 0, veiculosRoteirizacao: [{ remessas: [{ numeroRemessa: "99" }] }] },
+      { codigoRoteirizacao: 25 },
+    ] })));
+    const onInvalidRoute = vi.fn();
+    const routes = await asmx().listPendingRoutes(undefined, { onInvalidRoute });
+    expect(routes.map(route => route.id)).toEqual(["25"]);
+    expect(onInvalidRoute).toHaveBeenCalledWith("99", expect.any(Error));
+  });
+
+  it("compartilha páginas de Empresas, para quando encontra o cliente e retoma só quando necessário", async () => {
+    const pages: string[] = [];
+    const fetch = vi.fn(async (_url, init) => {
+      const { cd_empresa, pagina } = JSON.parse(init.body).filtros;
+      if (cd_empresa) return Response.json({ d: [] });
+      pages.push(pagina);
+      return Response.json({ d: [{ cd_empresa: pagina, qtdpaginas: "5", razao_social: "Cliente Teste" }] });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const client = asmx();
+    const companies = await Promise.all(["1", "1", "2"].map(code => client.getCompany({ code })));
+    expect(companies.map(item => item?.codigo)).toEqual(["1", "1", "2"]);
+    expect(pages).toEqual(["1", "2"]);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await client.getCompany({ code: "3" });
+    expect(pages).toEqual(["1", "2", "3"]);
+  });
+
   it("reads all Cargas_Buscar pages with UN and does not treat carga id as WayData code", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ d: [{ __type: "ignored", mensagem: "ok", Paginas: "1", nome: "ROTA 1", codigoClientePartida: "1", codigoClienteChegada: "2", dataInicial: "2026-08-08T08:00:00", dataFinal: "2026-08-08T18:00:00", veiculosRoteirizacao: [{ remessas: [] }], codigoRoteirizacao: 81, flagTracking: true }] }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
@@ -166,4 +221,13 @@ describe("CigamClient ASMX", () => {
     expect(empresaCalls.length).toBeGreaterThanOrEqual(3);
     expect(empresaCalls.length).toBeLessThan(6);
   });
+});
+
+it("não trata erro de negócio HTTP 200 no vínculo ou na situação como sucesso", async () => {
+  const mock = vi.fn().mockImplementation(() => Response.json({ d: [{ mensagem: "ERRO: carga rejeitada" }] }));
+  vi.stubGlobal("fetch", mock);
+  const client = new CigamClient({ baseUrl: "https://cigam.test/API.asmx", token: "test", asmx: { unit: "001" } });
+  await expect(client.recordRoutingCode("42", 100)).rejects.toThrow("carga rejeitada");
+  await expect(client.updateIntegrationStatus("42", { status: "INTEGRATED" })).rejects.toThrow("carga rejeitada");
+  expect(mock).toHaveBeenCalledTimes(2);
 });

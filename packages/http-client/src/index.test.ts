@@ -4,6 +4,22 @@ import { classifyHttpError, HttpClient, HttpError } from "./index";
 afterEach(() => vi.unstubAllGlobals());
 
 describe("HttpClient", () => {
+  it("distingue credenciais, permissão, validação e tempo de espera sem exibir a URL assinada", () => {
+    const url = "https://user:secret@waydata.test/rota?key=hidden";
+    const classify = (status: number) => classifyHttpError(new HttpError("erro", status, "<html>secret</html>", url));
+    expect(classify(401).message).toContain("credencial");
+    expect(classify(403).message).toContain("negou acesso");
+    expect(classify(422)).toMatchObject({ kind: "VALIDATION", retryable: false });
+    for (const status of [400, 401, 403, 404, 422, 500]) expect(classify(status).message).not.toMatch(/secret|hidden/);
+    expect(classifyHttpError(new Error(`Timeout ao acessar ${url}`)).message).toMatch(/tempo de espera/);
+    expect(classifyHttpError(new Error("fetch failed", { cause: { code: "ENOTFOUND" } })).message).toContain("DNS");
+  });
+
+  it("explica o campo inválido sem repetir o conteúdo rejeitado", () => {
+    const error = Object.assign(new Error("valor sensível"), { issues: [{ code: "too_small", minimum: 1, path: ["cliente", "nome"] }] });
+    expect(classifyHttpError(error)).toMatchObject({ kind: "VALIDATION", message: "cliente.nome é obrigatório" });
+  });
+
   it("retries transient GET failures", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))

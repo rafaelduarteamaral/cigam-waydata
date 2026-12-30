@@ -28,6 +28,7 @@ describe("IntegrationWorker", () => {
     }
     const remaining = await store.readPendingReceiptRoutes();
     expect(remaining).toHaveLength(5962);
+    expect(await store.readHealth()).toMatchObject({ pendingReceiptRoutes: 5962 });
     expect(new Set(remaining)).toEqual(new Set(codes));
     expect(cigam.listPendingRoutes).toHaveBeenCalledTimes(3);
     expect((await store.readLogs("0000-01-01", "9999-12-31")).filter(event => event.correlationId.startsWith("RECEIPT_SCAN_START:"))).toHaveLength(3);
@@ -408,5 +409,206 @@ describe("IntegrationWorker", () => {
     expect(cigam.recordInvoiceFollowUp).toHaveBeenCalledTimes(2);
     expect(cigam.recordInvoiceFollowUp).toHaveBeenCalledWith(expect.objectContaining({ result: expect.objectContaining({ status: "PARCIAL" }) }));
     expect(cigam.recordInvoiceFollowUp).toHaveBeenCalledWith(expect.objectContaining({ result: expect.objectContaining({ status: "REENTREGA" }) }));
+  });
+});
+
+describe("isolamento da sincronização Panebras", () => {
+  async function fixture() {
+    const store = new JsonlStore(await mkdtemp(path.join(os.tmpdir(), "panebras-")));
+    const shipment = { ...route, invoices: [{ id: "123", number: "123" }] };
+    const cigam = {
+      usesReceiptLinks: true,
+      listPendingRoutes: vi.fn().mockResolvedValue([shipment]),
+      recordRoutingCode: vi.fn().mockResolvedValue({}),
+      updateIntegrationStatus: vi.fn().mockResolvedValue({}),
+      recordInvoiceFollowUp: vi.fn().mockResolvedValue({}),
+    };
+    const wayData = {
+      getClient: vi.fn().mockResolvedValue({ codigo: "C1", nome: "Cliente Teste", classificacao: "A" }),
+      createRouting: vi.fn().mockResolvedValue({ CodigoRoteirizacao: 1234 }),
+      updateRouting: vi.fn().mockResolvedValue({ CodigoRoteirizacao: 1234 }),
+      listDeliveryResults: vi.fn().mockResolvedValue([]),
+    };
+    const deps = { store, enabled: true, cigam: cigam as never, wayData: wayData as never };
+    return { store, cigam, wayData, deps, worker: new IntegrationWorker(deps) };
+  }
+
+  it("não envia lote parcial se a segunda página falhar e identifica o motivo no evento", async () => {
+    const { deps, wayData, store } = await fixture();
+    const cigam = new CigamClient({ baseUrl: "https://cigam.test", token: "test", maxRetries: 0, asmx: { unit: "001" } });
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ d: [{ Paginas: "2", codigoRoteirizacao: 42 }] }))
+      .mockResolvedValueOnce(new Response("falhou", { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+    try { await new IntegrationWorker({ ...deps, cigam }).runCycle(); } finally { vi.unstubAllGlobals(); }
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(wayData.createRouting).not.toHaveBeenCalled();
+    expect(wayData.listDeliveryResults).toHaveBeenCalledOnce();
+    const errors = (await store.readLogs("0000-01-01", "9999-12-31")).filter(event => event.status === "ERROR");
+    expect(errors).toMatchObject([{ httpStatus: 503, message: expect.stringContaining("página 2"), guidance: expect.stringContaining("serviço") }]);
+  });
+
+  it("explica a falha no cliente antes de qualquer PUT e não aguarda o envio do alerta", async () => {
+    const { deps, wayData, store } = await fixture();
+    const send = vi.fn().mockImplementation(() => new Promise(() => {}));
+    wayData.getClient.mockRejectedValueOnce(Object.assign(new Error("HTTP 403"), { status: 403, endpoint: "/cliente/id" }));
+    await new IntegrationWorker({ ...deps, notifier: { send } as never }).runCycle();
+    const [event] = (await store.readLogs("0000-01-01", "9999-12-31")).filter(event => event.status === "ERROR");
+    expect(event).toMatchObject({ operation: "READ", httpStatus: 403, reference: { client: "C1", route: "R1" },
+      guidance: expect.stringContaining("permissão"), message: expect.stringContaining("A rota não foi enviada") });
+    expect(event?.request).toBeUndefined();
+    expect(send.mock.calls[0]?.[0].text).toContain(event?.id);
+    expect(wayData.createRouting).not.toHaveBeenCalled();
+    expect(await store.readReprocessRequests()).toEqual([]);
+  });
+
+  it("mantém URLs assinadas e credenciais fora das mensagens e alertas", async () => {
+    const { deps, cigam, store } = await fixture();
+    const send = vi.fn().mockResolvedValue(true);
+    const worker = new IntegrationWorker({ ...deps, notifier: { send } as never });
+    const receiptUrl = "https://wayds.net/canhoto.jpg?signature=oculto";
+    cigam.recordInvoiceFollowUp.mockRejectedValueOnce(new Error(`Falha ${receiptUrl} Authorization: Bearer segredo`));
+    await expect(worker.processDelivery({ routeCode: 42, invoiceId: "123", orderCode: "R1", status: "ENTREGUE", receiptUrl })).rejects.toThrow();
+    const error = (await store.readLogs("0000-01-01", "9999-12-31")).find(event => event.status === "ERROR");
+    expect(error?.message).toContain("NF 123 da rota 42");
+    expect(error?.message).not.toMatch(/segredo|oculto/);
+    expect(send.mock.calls[0]?.[0].text).not.toMatch(/segredo|oculto/);
+  });
+
+  it("compartilha a criação do cliente entre rotas concorrentes e renova a consulta no próximo lote", async () => {
+    const { deps, wayData, cigam } = await fixture();
+    const createClient = vi.fn().mockResolvedValue({});
+    const worker = new IntegrationWorker({ ...deps, wayData: { ...wayData, createClient } as never });
+    wayData.getClient.mockResolvedValueOnce(null);
+    cigam.listPendingRoutes.mockResolvedValueOnce([route, route, { ...route, id: "R2" }, { ...route, id: "R3" }]);
+    await worker.runCycle();
+    expect(wayData.getClient).toHaveBeenCalledOnce();
+    expect(createClient).toHaveBeenCalledOnce();
+    expect(wayData.createRouting).toHaveBeenCalledTimes(3);
+    cigam.listPendingRoutes.mockResolvedValueOnce([route, { ...route, id: "R2" }]);
+    await worker.runCycle();
+    expect(wayData.getClient).toHaveBeenCalledTimes(2);
+    expect(createClient).toHaveBeenCalledOnce();
+    expect(wayData.updateRouting).toHaveBeenCalledTimes(2);
+  });
+
+  it("atualiza o cliente alterado mesmo após confirmar o cadastro na primeira rota", async () => {
+    const { deps, wayData, cigam } = await fixture();
+    const updateClient = vi.fn().mockResolvedValue({});
+    const worker = new IntegrationWorker({ ...deps, concurrency: 1, wayData: { ...wayData, updateClient } as never });
+    cigam.listPendingRoutes.mockResolvedValueOnce([route, { ...route, id: "R2", clients: route.clients.map(c => ({ ...c, changed: true })) }]);
+    await worker.runCycle();
+    expect(wayData.getClient).toHaveBeenCalledTimes(2);
+    expect(updateClient).toHaveBeenCalledOnce();
+    expect(wayData.createRouting).toHaveBeenCalledTimes(2);
+  });
+
+  it("evita reler a fila inteira por remessa durante indisponibilidade", async () => {
+    const { worker, cigam, wayData, store } = await fixture();
+    const read = vi.spyOn(store, "readReprocessRequests");
+    cigam.listPendingRoutes.mockResolvedValueOnce(Array.from({ length: 20 }, (_, i) => ({ ...route, id: String(i + 1) })));
+    wayData.createRouting.mockRejectedValue(Object.assign(new Error("HTTP 503"), { status: 503, endpoint: "/Roteirizacao/integracao" }));
+    await worker.runCycle();
+    expect(read).toHaveBeenCalledTimes(2);
+    const queue = await store.readReprocessRequests();
+    expect(queue).toHaveLength(20);
+    expect(queue.every(item => item.status === "PENDING")).toBe(true);
+  });
+
+  it("envia antes dos canhotos e aceita outro ciclo durante consulta lenta sem duplicar a consulta", async () => {
+    const { worker, cigam, wayData, store } = await fixture();
+    let finish!: () => void;
+    const waiting = new Promise<never[]>(resolve => { finish = () => resolve([]); });
+    wayData.listDeliveryResults.mockReturnValueOnce(waiting);
+    const first = worker.runCycle();
+    try {
+      await vi.waitFor(() => expect(wayData.listDeliveryResults).toHaveBeenCalledOnce());
+      expect(cigam.updateIntegrationStatus).toHaveBeenCalledBefore(wayData.listDeliveryResults);
+      await Promise.all([worker.runCycle(), worker.runCycle()]);
+      expect(cigam.listPendingRoutes).toHaveBeenCalledTimes(2);
+      expect(wayData.listDeliveryResults).toHaveBeenCalledOnce();
+      expect(wayData.createRouting).toHaveBeenCalledOnce();
+      expect(wayData.updateRouting).toHaveBeenCalledOnce();
+      expect(await store.readHealth()).toMatchObject({ status: "RUNNING", shipmentStage: "IDLE", receiptStage: "SCANNING" });
+    } finally { finish(); await first; }
+    expect(await store.readHealth()).toMatchObject({ status: "IDLE", receiptStage: "IDLE" });
+  });
+
+  it("isola falha de canhotos, preserva o código e não cria uma segunda rota após reinício", async () => {
+    const { worker, deps, wayData, cigam, store } = await fixture();
+    wayData.listDeliveryResults.mockRejectedValueOnce(new Error("indisponível"));
+    await worker.runCycle();
+    const logs = await store.readLogs("0000-01-01", "9999-12-31");
+    expect(logs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ direction: "WAYDATA_TO_CIGAM", status: "ERROR" }),
+      expect.objectContaining({ correlationId: "ROUTE:01:R1", status: "SUCCESS" }),
+    ]));
+    expect(cigam.recordRoutingCode).toHaveBeenCalledWith("R1", 1234);
+    expect(cigam.recordInvoiceFollowUp).not.toHaveBeenCalled();
+    await new IntegrationWorker(deps).runCycle();
+    expect(wayData.createRouting).toHaveBeenCalledOnce();
+    expect(wayData.updateRouting).toHaveBeenCalledOnce();
+  });
+
+  it("aguarda URL válida e envia o canhoto uma vez mesmo com registros concorrentes", async () => {
+    const { worker, cigam, wayData, store } = await fixture();
+    const delivery = { routeCode: 42, invoiceId: "123", orderCode: "R1", status: "ENTREGUE" };
+    wayData.listDeliveryResults.mockResolvedValueOnce([delivery]);
+    await worker.runCycle();
+    expect(cigam.recordInvoiceFollowUp).not.toHaveBeenCalled();
+    expect(await store.readPendingReceiptRoutes()).toEqual(["42"]);
+    const signed = { ...delivery, receiptUrl: "https://wayds.net/123.png" };
+    wayData.listDeliveryResults.mockResolvedValue([signed, signed]);
+    await worker.runCycle();
+    await worker.runCycle();
+    expect(cigam.recordInvoiceFollowUp).toHaveBeenCalledOnce();
+    expect(await store.readPendingReceiptRoutes()).toEqual([]);
+  });
+
+  it("separa a falha da nota auxiliar do sucesso da rota quando a nota está habilitada", async () => {
+    const { deps, cigam, store } = await fixture();
+    cigam.recordInvoiceFollowUp.mockRejectedValue(new Error("Anexos nao pode ser em branco"));
+    await new IntegrationWorker({ ...deps, requireReceiptAttachment: false }).runCycle();
+    const events = await store.readLogs("0000-01-01", "9999-12-31");
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ correlationId: "ROUTE:01:R1", status: "SUCCESS" }),
+      expect.objectContaining({ correlationId: "FOLLOWUP:ROUTE:01:R1", status: "ERROR",
+        message: expect.stringContaining("faltou o anexo"), guidance: expect.stringContaining("Não reenvie a carga") }),
+    ]));
+    expect(await store.readReprocessRequests()).toEqual([]);
+  });
+
+  it("recupera o bloqueio de ciclo após erro no indicador de saúde", async () => {
+    const { worker, store, cigam } = await fixture();
+    const spy = vi.spyOn(store, "heartbeat").mockRejectedValue(new Error("disco indisponível"));
+    await expect(worker.runCycle()).rejects.toThrow("disco indisponível");
+    spy.mockRestore();
+    await worker.runCycle();
+    expect(cigam.listPendingRoutes).toHaveBeenCalledOnce();
+  });
+
+  it("mantém o vínculo se a confirmação no CIGAM falhar e evita repetir o PUT", async () => {
+    const { worker, cigam, wayData, store } = await fixture();
+    cigam.recordRoutingCode.mockRejectedValueOnce(new Error("Timeout ao salvar vínculo"));
+    await worker.runCycle();
+    expect(await store.getRouteExternalCode("01:R1")).toBe(1234);
+    expect(await store.readReprocessRequests()).toEqual([]);
+    expect(cigam.updateIntegrationStatus).not.toHaveBeenCalled();
+    const events = await store.readLogs("0000-01-01", "9999-12-31");
+    expect(events).toContainEqual(expect.objectContaining({ status: "ERROR", externalCode: 1234,
+      message: expect.stringContaining("WayData confirmou"), guidance: expect.stringContaining("Não crie outra rota") }));
+    await worker.runCycle();
+    expect(wayData.createRouting).toHaveBeenCalledOnce();
+    expect(wayData.updateRouting).toHaveBeenCalledOnce();
+    expect(cigam.updateIntegrationStatus).toHaveBeenCalledOnce();
+  });
+
+  it("não tenta criar novamente uma carga avaliada no mesmo ciclo da fila", async () => {
+    const { worker, wayData, store } = await fixture();
+    await store.requestReprocess({ id: randomUUID(), requestedAt: "2026-01-01T00:00:00Z",
+      requestedBy: "worker", originalCorrelationId: "ROUTE:01:R1", entity: "ROUTE", reference: "R1", status: "PENDING" });
+    await worker.runCycle();
+    expect(wayData.createRouting).toHaveBeenCalledOnce();
+    expect(wayData.updateRouting).not.toHaveBeenCalled();
+    expect(await store.readReprocessRequests()).toMatchObject([{ status: "DONE" }]);
   });
 });

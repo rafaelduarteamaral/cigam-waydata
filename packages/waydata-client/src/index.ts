@@ -1,5 +1,5 @@
 import { HttpClient, HttpError } from "@cigam-waydata/http-client";
-import { mapIntegraWayDeliveries, wayDataClientSchema, wayDataRoutingSchema, type DeliveryResult, type WayDataClient as WayDataClientPayload, type WayDataRoutingInput } from "@cigam-waydata/shared";
+import { mapIntegraWayDeliveries, mapLimited, wayDataClientSchema, wayDataRoutingSchema, type DeliveryResult, type WayDataClient as WayDataClientPayload, type WayDataRoutingInput } from "@cigam-waydata/shared";
 
 export interface RoutingResponse {
   nome: string;
@@ -54,19 +54,23 @@ function parseRoutingResponse(raw: unknown, fallbackNome: string, status = 200):
 
 export class WayDataClient {
   readonly baseUrl: string;
-  lastDeliveryScan: { covers: number; routeCodes: string[]; results: number } | undefined;
+  lastDeliveryScan: { covers: number; routeCodes: string[]; results: number; invalidCovers: number } | undefined;
   private readonly http: HttpClient;
   private readonly token: string;
   private readonly allowedReceiptHosts: Set<string>;
   private readonly maxConcurrentDownloads: number;
+  private readonly scanConcurrency: number;
+  private readonly timeoutMs: number;
   private activeDownloads = 0;
   private readonly downloadWaiters: Array<() => void> = [];
 
-  constructor(options: { baseUrl: string; token: string; timeoutMs?: number; maxRetries?: number; allowedReceiptHosts?: string[]; maxConcurrentDownloads?: number }) {
+  constructor(options: { baseUrl: string; token: string; timeoutMs?: number; maxRetries?: number; allowedReceiptHosts?: string[]; maxConcurrentDownloads?: number; scanConcurrency?: number }) {
     this.baseUrl = options.baseUrl;
     this.http = new HttpClient(options);
     this.token = options.token;
     this.maxConcurrentDownloads = Math.max(1, options.maxConcurrentDownloads ?? 2);
+    this.scanConcurrency = Math.max(1, Math.min(4, options.scanConcurrency ?? 2));
+    this.timeoutMs = options.timeoutMs ?? 30_000;
     this.allowedReceiptHosts = new Set([
       hostOf(options.baseUrl) ?? "",
       "wayds.net",
@@ -180,21 +184,27 @@ export class WayDataClient {
     this.lastDeliveryScan = undefined;
     const covers = await this.listRouteCovers(dateFrom, dateTo);
     const codes = new Set<string>(pendingRouteCodes);
+    let invalidCovers = 0;
     for (const cover of covers) {
       const code = Number(cover.codigorota ?? cover.codigoRota ?? cover.CodigoRota ?? cover.codigo);
-      if (!Number.isSafeInteger(code) || code <= 0) throw new Error("Capa WayData sem CodigoRota válido");
+      if (!Number.isSafeInteger(code) || code <= 0) {
+        if (!onRouteError) throw new Error("Capa WayData sem CodigoRota válido");
+        invalidCovers++;
+        continue;
+      }
       codes.add(String(code));
     }
-    const results: DeliveryResult[] = [];
-    for (const code of codes) {
+    const batches = await mapLimited([...codes], this.scanConcurrency, async code => {
       try {
-        results.push(...mapIntegraWayDeliveries(await this.getRoute(code)));
+        return mapIntegraWayDeliveries(await this.getRoute(code));
       } catch (error) {
         if (!onRouteError) throw error;
         await onRouteError(code, error);
+        return [];
       }
-    }
-    this.lastDeliveryScan = { covers: covers.length, routeCodes: [...codes], results: results.length };
+    });
+    const results = batches.flat();
+    this.lastDeliveryScan = { covers: covers.length, routeCodes: [...codes], results: results.length, invalidCovers };
     return results;
   }
 
@@ -204,14 +214,15 @@ export class WayDataClient {
       const parsed = new URL(url);
       if (!this.allowedReceiptHosts.has(parsed.hostname)) throw new Error("Origem do canhoto não autorizada");
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("Protocolo de canhoto não autorizado");
-      const response = await fetch(url, { headers: { Accept: "application/pdf,image/png,image/jpeg", Authorization: `Bearer ${this.token}` }, redirect: "follow" });
+      const response = await fetch(url, { headers: { Accept: "application/pdf,image/png,image/jpeg", Authorization: `Bearer ${this.token}` }, redirect: "follow", signal: AbortSignal.timeout(this.timeoutMs) });
       const finalHost = hostOf(response.url);
       if (!finalHost || !this.allowedReceiptHosts.has(finalHost)) throw new Error("Redirecionamento de canhoto não autorizado");
-      if (!response.ok) throw new Error(`Receipt download failed with HTTP ${response.status}`);
+      if (!response.ok) throw new HttpError("Falha ao baixar o canhoto", response.status, null, "arquivo do canhoto");
       const contentType = response.headers.get("content-type")?.split(";")[0] ?? "";
-      if (!["application/pdf", "image/png", "image/jpeg"].includes(contentType)) throw new Error("Unsupported receipt content type");
+      if (!["application/pdf", "image/png", "image/jpeg"].includes(contentType)) throw new Error("O canhoto precisa estar em PDF, PNG ou JPEG.");
       const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) throw new Error("Receipt size is invalid");
+      if (bytes.byteLength === 0) throw new Error("O arquivo do canhoto está vazio.");
+      if (bytes.byteLength > maxBytes) throw new Error(`O arquivo do canhoto ultrapassa o limite de ${maxBytes.toLocaleString("pt-BR")} bytes.`);
       return { bytes, contentType };
     } finally {
       this.releaseDownload();

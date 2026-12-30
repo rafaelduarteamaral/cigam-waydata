@@ -14,9 +14,24 @@ import { IntegrationWorker } from "./worker";
 const config = loadConfig();
 const store = new JsonlStore(config.dataDirectory);
 const cigam = config.cigam ? new CigamClient({ ...config.cigam, paths: Object.fromEntries(Object.entries(config.cigam.paths).filter(([, value]) => value)) as never, timeoutMs: config.timeoutMs, maxRetries: config.maxRetries }) : undefined;
-const wayData = config.wayData ? new WayDataClient({ ...config.wayData, timeoutMs: config.timeoutMs, maxRetries: config.maxRetries }) : undefined;
+const wayData = config.wayData ? new WayDataClient({ ...config.wayData, timeoutMs: config.timeoutMs, maxRetries: config.maxRetries, scanConcurrency: config.readConcurrency }) : undefined;
 const notifier = config.smtp ? new AlertNotifier(config.smtp) : undefined;
-const worker = new IntegrationWorker({ store, enabled: config.enabled, writeEnabled: config.syncMode === "write", concurrency: config.concurrency, deliveryLookbackDays: config.deliveryLookbackDays, logRetentionDays: config.logRetentionDays, routeAllowlist: config.routeAllowlist, maxWriteRoutes: config.maxWriteRoutes, ...(cigam ? { cigam } : {}), ...(wayData ? { wayData } : {}), ...(notifier ? { notifier } : {}) });
+const worker = new IntegrationWorker({
+  store,
+  intervalMs: config.intervalMs,
+  requireReceiptAttachment: config.requireReceiptAttachment,
+  enabled: config.enabled,
+  writeEnabled: config.syncMode === "write",
+  concurrency: config.concurrency,
+  readConcurrency: config.readConcurrency,
+  deliveryLookbackDays: config.deliveryLookbackDays,
+  logRetentionDays: config.logRetentionDays,
+  routeAllowlist: config.routeAllowlist,
+  maxWriteRoutes: config.maxWriteRoutes,
+  ...(cigam ? { cigam } : {}),
+  ...(wayData ? { wayData } : {}),
+  ...(notifier ? { notifier } : {}),
+});
 
 let stopped = false;
 
@@ -25,8 +40,7 @@ async function cycle(): Promise<void> {
   await worker.runCycle();
 }
 
-if (notifier) {
-  await notifier.verify().catch(() => store.writeLog({
+const verification = notifier?.verify().catch(() => store.writeLog({
     id: randomUUID(),
     timestamp: new Date().toISOString(),
     correlationId: "SMTP:VERIFY",
@@ -36,13 +50,19 @@ if (notifier) {
     attempt: 1,
     status: "ERROR",
     reference: {},
-    message: "SMTP configurado, mas a verificação do servidor de e-mail falhou.",
+    message: "A integração continua ativa. A conexão com o servidor de alertas por e-mail falhou.",
+    guidance: "Confira no monitor os erros do período e valide o endereço, a porta e a autenticação do SMTP.",
   }).catch(() => undefined));
-}
 
-await cycle();
-if (process.env.SYNC_ONCE === "true") process.exit(0);
-const timer = setInterval(() => void cycle(), config.intervalMs);
+if (process.env.SYNC_ONCE === "true") {
+  await Promise.all([cycle(), verification]);
+  await notifier?.flush();
+  process.exit(0);
+}
+function tick() {
+  void cycle().catch(() => console.error("Falha no ciclo. Verifique o diretório de dados e a saúde do worker."));
+}
+const timer = setInterval(tick, config.intervalMs);
 
 function shutdown(): void {
   stopped = true;
@@ -51,3 +71,5 @@ function shutdown(): void {
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+tick();

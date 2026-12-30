@@ -8,6 +8,7 @@ import {
   mapEmpresaToDriver,
   mapEmpresaToWayDataClient,
   mapIntegrationStatusToSituacao,
+  mapLimited,
   toAsmxDate,
   toAsmxTime,
   unwrapAsmx,
@@ -61,6 +62,18 @@ const asmxPaths: CigamPaths = {
 
 function at(path: string, id: string): string {
   return path.replace("{id}", encodeURIComponent(id));
+}
+
+// These ASMX methods may return HTTP 200 for an explicit business rejection.
+// Older deployments also return an empty body on success.
+function checkAsmxWrite(response: unknown): unknown {
+  const rows = unwrapAsmx(response);
+  const direct = response && typeof response === "object" ? (response as AsmxRecord) : {};
+  const messages = [...rows.map(row => row.mensagem ?? row.Mensagem), direct.mensagem, direct.Mensagem,
+    typeof direct.d === "string" ? direct.d : undefined, typeof response === "string" ? response : undefined];
+  const failure = messages.find(value => typeof value === "string" && /^\s*(erro|falha|error)\b/i.test(value));
+  if (failure) throw new Error(`CIGAM recusou a gravação: ${failure}`);
+  return response;
 }
 
 function configuredStartDate(value: string | undefined): Date | undefined {
@@ -119,12 +132,21 @@ function rowForShipment(row: AsmxRecord, shipmentId: string): AsmxRecord {
   return { ...row, codigoRoteirizacao: Number(shipmentId) || shipmentId, veiculosRoteirizacao: vehicles };
 }
 
+export class CigamPageError extends Error {
+  constructor(readonly page: number, cause: unknown) {
+    super(`Falha na página ${page} de Cargas_Buscar.`, { cause });
+  }
+}
+
 export class CigamClient {
   private readonly http: HttpClient;
   private readonly paths: CigamPaths;
   private readonly asmx: CigamAsmxOptions | undefined;
   private readonly companyByCode = new Map<string, WayDataClient>();
-  private companiesIndexed = false;
+  private readonly companyLookups = new Map<string, Promise<WayDataClient | null>>();
+  private nextCompanyPage = 1;
+  private companyPages = 1;
+  private indexing: Promise<void> | undefined;
   private readonly driverByCode = new Map<string, CigamDriver>();
 
   constructor(options: { baseUrl: string; token: string; authorizationScheme?: "bearer" | "raw"; timeoutMs?: number; maxRetries?: number; paths?: Partial<CigamPaths>; asmx?: CigamAsmxOptions }) {
@@ -175,10 +197,10 @@ export class CigamClient {
   }
 
   /** Completa `cpfMotorista`/`nomeMotorista` a partir do cadastro CIGAM; falhas na busca não bloqueiam a integração. */
-  private async withDriverData(route: CigamRoute): Promise<CigamRoute> {
+  async withDriverData(route: CigamRoute): Promise<CigamRoute> {
     const vehicles = (route.routing as { veiculosRoteirizacao?: unknown } | undefined)?.veiculosRoteirizacao;
     if (!this.asmx || !Array.isArray(vehicles)) return route;
-    const enriched = await Promise.all(vehicles.map(async (vehicle) => {
+    const enriched = await mapLimited(vehicles, 2, async (vehicle) => {
       const record = vehicle && typeof vehicle === "object" && !Array.isArray(vehicle) ? vehicle as AsmxRecord : undefined;
       if (!record || record.cpfMotorista || record.codigoMotorista === undefined) return vehicle;
       try {
@@ -187,7 +209,7 @@ export class CigamClient {
       } catch {
         return vehicle;
       }
-    }));
+    });
     return { ...route, routing: { ...route.routing, veiculosRoteirizacao: enriched } };
   }
 
@@ -204,27 +226,39 @@ export class CigamClient {
     return null;
   }
 
-  private async indexCompaniesByCode(wanted: string): Promise<WayDataClient | null> {
-    if (this.companiesIndexed) return this.cachedCompany(wanted) ?? null;
-    let pages = 1;
-    let found: WayDataClient | null = null;
-    for (let page = 1; page <= pages; page += 1) {
-      const rows = await this.fetchEmpresaRows({ pagina: String(page) });
-      if (page === 1) {
-        const declared = Number(rows[0]?.qtdpaginas ?? rows[0]?.Paginas ?? 1);
-        pages = Number.isFinite(declared) && declared > 0 ? Math.min(declared, 500) : 1;
-      }
-      for (const row of rows) {
-        const mapped = mapEmpresaToWayDataClient(row, String(row.cd_empresa ?? row.Cd_empresa ?? ""));
-        if (mapped) this.rememberCompany(mapped);
-      }
-      if (!found) found = this.findCompanyInRows(rows, wanted);
+  private async indexNextCompanyPage(): Promise<void> {
+    const rows = await this.fetchEmpresaRows({ pagina: String(this.nextCompanyPage) });
+    if (this.nextCompanyPage === 1) {
+      const declared = Number(rows[0]?.qtdpaginas ?? rows[0]?.Paginas ?? 1);
+      this.companyPages = Number.isInteger(declared) && declared > 0 ? Math.min(declared, 500) : 1;
     }
-    this.companiesIndexed = true;
-    return found ?? this.cachedCompany(wanted) ?? null;
+    for (const row of rows) {
+      const mapped = mapEmpresaToWayDataClient(row, String(row.cd_empresa ?? row.Cd_empresa ?? ""));
+      if (mapped) this.rememberCompany(mapped);
+    }
+    this.nextCompanyPage++;
   }
 
-  async listPendingRoutes(since?: string): Promise<CigamRoute[]> {
+  private async lookupCompany(code: string): Promise<WayDataClient | null> {
+    // Some ASMX installations ignore cd_empresa. Share each fallback page and
+    // stop paging as soon as every waiting caller has found its own record.
+    for (const variant of new Set([code, code.replace(/^0+/, "")].filter(Boolean))) {
+      const hit = this.findCompanyInRows(await this.fetchEmpresaRows({ cd_empresa: variant }), code);
+      if (hit) return hit;
+    }
+    while (!this.cachedCompany(code) && this.nextCompanyPage <= this.companyPages) {
+      this.indexing ??= this.indexNextCompanyPage().finally(() => { this.indexing = undefined; });
+      await this.indexing;
+    }
+    return this.cachedCompany(code) ?? null;
+  }
+
+  async listPendingRoutes(since?: string, options: {
+    deferDrivers?: boolean;
+    concurrency?: number;
+    onPageLimit?: (last: number, declared: number) => Promise<void>;
+    onInvalidRoute?: (id: string, error: unknown) => Promise<void>;
+  } = {}): Promise<CigamRoute[]> {
     if (this.asmx) {
       const to = new Date();
       const requestedFrom = since ? new Date(since) : new Date(to.getTime() - Math.max(0, (this.asmx.lookbackDays ?? 4) - 1) * 86_400_000);
@@ -232,22 +266,31 @@ export class CigamClient {
       const from = startDate && requestedFrom < startDate ? startDate : requestedFrom;
       const firstPage = Math.max(1, this.asmx.page ?? 1);
       const maxPages = Math.max(1, this.asmx.maxPages ?? 50);
-      let pages = firstPage;
-      const rows: AsmxRecord[] = [];
-
-      for (let page = firstPage; page <= pages && page < firstPage + maxPages; page += 1) {
-        const raw = await this.http.request<unknown>(this.paths.pendingRoutes, {
-          method: "POST",
-          retry: true,
-          body: JSON.stringify({ filtros: { dt_inicial: toAsmxDate(from), dt_final: toAsmxDate(to), UN: this.asmx.unit, Pagina: String(page) } }),
-        });
-        const pageRows = unwrapAsmx(raw);
-        if (page === firstPage) {
-          const declared = Number(pageRows[0]?.Paginas ?? pageRows[0]?.qtdpaginas ?? firstPage);
-          if (Number.isFinite(declared) && declared >= firstPage) pages = Math.min(declared, firstPage + maxPages - 1);
+      const filters = { dt_inicial: toAsmxDate(from), dt_final: toAsmxDate(to), UN: this.asmx.unit };
+      const readPage = async (page: number) => {
+        try {
+          const raw = await this.http.request<unknown>(this.paths.pendingRoutes, {
+            method: "POST", retry: true, body: JSON.stringify({ filtros: { ...filters, Pagina: String(page) } }),
+          });
+          const rows = unwrapAsmx(raw);
+          if (!rows.length && (page !== firstPage || !(Array.isArray(raw) || Array.isArray((raw as AsmxRecord | null)?.d)))) {
+            throw new Error("O CIGAM não devolveu a lista esperada. Confira o período e a resposta da API.");
+          }
+          const rejection = rows.find(row => /^\s*(erro|falha|error)\b/i.test(String(row.mensagem ?? row.Mensagem)));
+          if (rejection) throw new Error(String(rejection.mensagem ?? rejection.Mensagem));
+          return rows;
+        } catch (error) {
+          throw new CigamPageError(page, error);
         }
-        rows.push(...pageRows);
-      }
+      };
+      const rows = await readPage(firstPage);
+      const declaredPages = Number(rows[0]?.Paginas ?? rows[0]?.qtdpaginas ?? firstPage);
+      const last = Number.isSafeInteger(declaredPages) ? Math.min(declaredPages, firstPage + maxPages - 1) : firstPage;
+      if (last < declaredPages) await options.onPageLimit?.(last, declaredPages);
+      // Keep deterministic page order even when later responses finish first.
+      const pages = Array.from({ length: Math.max(0, last - firstPage) }, (_, i) => firstPage + 1 + i);
+      const batches = await mapLimited(pages, Math.min(2, options.concurrency ?? 2), readPage);
+      for (const batch of batches) rows.push(...batch);
 
       const candidates = new Map<string, { row: AsmxRecord; useSummary: boolean }>();
       for (const row of rows) {
@@ -262,12 +305,19 @@ export class CigamClient {
           });
         }
       }
-      const declaredPages = Number(rows[0]?.Paginas ?? rows[0]?.qtdpaginas ?? 0);
       if (candidates.size === 0 && Number.isFinite(declaredPages) && declaredPages > 1) {
         throw new Error(`CIGAM informou ${declaredPages} página(s), mas Cargas_Buscar não retornou codigoRoteirizacao nem numeroRemessa válidos`);
       }
-      return Promise.all([...candidates.entries()]
-        .map(([id, candidate], index) => this.withDriverData(mapCargaRowToRoute(candidate.row, { company: this.asmx!.company ?? "PANEBRAS", branch: this.asmx!.unit, index, includeRouting: candidate.useSummary }))));
+      const routes: CigamRoute[] = [];
+      for (const [id, candidate] of candidates) {
+        try {
+          routes.push(mapCargaRowToRoute(candidate.row, { company: this.asmx.company ?? "PANEBRAS", branch: this.asmx.unit, includeRouting: candidate.useSummary }));
+        } catch (error) {
+          if (!options.onInvalidRoute) throw error;
+          await options.onInvalidRoute(id, error);
+        }
+      }
+      return options.deferDrivers ? routes : mapLimited(routes, 4, route => this.withDriverData(route));
     }
     const separator = this.paths.pendingRoutes.includes("?") ? "&" : "?";
     const query = since ? `${separator}updatedSince=${encodeURIComponent(since)}` : "";
@@ -307,15 +357,13 @@ export class CigamClient {
       const cached = this.cachedCompany(input.code);
       if (cached) return cached;
 
-      // Collection documents cnpjcpf; cd_empresa is often ignored on PANEBRAS and returns page 1.
-      const variants = [...new Set([input.code, input.code.replace(/^0+/, "") || ""].filter(Boolean))];
-      for (const variant of variants) {
-        const rows = await this.fetchEmpresaRows({ cd_empresa: variant });
-        const hit = this.findCompanyInRows(rows, input.code);
-        if (hit) return hit;
+      const code = input.code;
+      let lookup = this.companyLookups.get(code);
+      if (!lookup) {
+        lookup = this.lookupCompany(code).finally(() => this.companyLookups.delete(code));
+        this.companyLookups.set(code, lookup);
       }
-
-      return this.indexCompaniesByCode(input.code);
+      return lookup;
     }
     if (!input.code) return null;
     try {
@@ -340,7 +388,7 @@ export class CigamClient {
             hora: toAsmxTime(now),
           },
         }),
-      });
+      }).then(checkAsmxWrite);
     }
     return this.http.request(at(this.paths.status, id), { method: "PATCH", body: JSON.stringify(payload) });
   }
@@ -355,7 +403,7 @@ export class CigamClient {
             numeroRemessa: String(numeroRemessa),
           },
         }),
-      });
+      }).then(checkAsmxWrite);
     }
     return this.http.request(at(this.paths.routingCode, numeroRemessa), {
       method: "PATCH",

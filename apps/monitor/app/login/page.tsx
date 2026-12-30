@@ -2,6 +2,7 @@
 
 import { LockKeyhole, Waypoints } from "lucide-react";
 import { FormEvent, useState } from "react";
+import { monitorFailure } from "../messages";
 
 export default function LoginPage() {
   const [username, setUsername] = useState("");
@@ -20,9 +21,9 @@ export default function LoginPage() {
     setError("");
     try {
       const response = await fetch(`${apiBase}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
-      if (!response.ok) { setError("Usuário ou senha inválidos."); return; }
+      if (!response.ok) { setError(monitorFailure("login", response.status)); return; }
       window.location.assign(apiBase);
-    } catch { setError("Não foi possível validar o acesso. Tente novamente."); }
+    } catch { setError(monitorFailure("login")); }
     finally { setLoading(false); }
   }
 

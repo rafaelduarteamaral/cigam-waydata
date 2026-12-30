@@ -1,0 +1,65 @@
+{
+  "info": {
+    "name": "Diagnóstico CIGAM WayData",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "dia",
+      "value": "2026-12-30"
+    },
+    {
+      "key": "pagina",
+      "value": "1"
+    },
+    {
+      "key": "unidade",
+      "value": "001"
+    }
+  ],
+  "item": [
+    {
+      "name": "CIGAM - Cargas_Buscar",
+      "request": {
+        "method": "POST",
+        "url": "https://panebrasportais.cigam.cloud/API_ERP/api/API.asmx/Cargas_Buscar",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"filtros\": {\n    \"dt_inicial\": \"{{dia}}\",\n    \"dt_final\": \"{{dia}}\",\n    \"UN\": \"{{unidade}}\",\n    \"Pagina\": \"{{pagina}}\"\n  }\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "WayData - Capas por dia",
+      "request": {
+        "method": "GET",
+        "url": "https://restrito.waydatasolution.com.br/integraway/api/v1/rota/capa?dataInicial={{dia}}&dataFinal={{dia}}"
+      }
+    },
+    {
+      "name": "Monitor - Login disponível",
+      "request": {
+        "method": "GET",
+        "url": "https://panebrasportais.cigam.cloud/WayData/monitor/login"
+      }
+    },
+    {
+      "name": "Monitor - Saúde com sessão obrigatória",
+      "request": {
+        "method": "GET",
+        "url": "https://panebrasportais.cigam.cloud/WayData/monitor/api/health"
+      }
+    }
+  ]
+}
