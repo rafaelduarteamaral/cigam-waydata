@@ -14,11 +14,20 @@ it.each([
   expect(() => loadConfig()).toThrow(name);
 });
 
-it("permite acelerar as leituras mantendo uma única gravação por vez", () => {
+it.each(["1", "4", undefined])("usa duas leituras e exige anexo por padrão com SYNC_CONCURRENCY=%s", concurrency => {
+  vi.stubEnv("SYNC_MODE", "disabled");
+  vi.stubEnv("SYNC_CONCURRENCY", concurrency);
+  vi.stubEnv("SYNC_READ_CONCURRENCY", undefined);
+  vi.stubEnv("CIGAM_REQUIRE_RECEIPT_ATTACHMENT", undefined);
+  expect(loadConfig()).toMatchObject({
+    concurrency: Number(concurrency ?? 4), readConcurrency: 2, requireReceiptAttachment: true,
+  });
+});
+
+it("respeita ajustes explícitos de leitura e anexo sem alterar a concorrência de gravação", () => {
   vi.stubEnv("SYNC_MODE", "disabled");
   vi.stubEnv("SYNC_CONCURRENCY", "1");
-  vi.stubEnv("SYNC_READ_CONCURRENCY", undefined);
-  expect(loadConfig().readConcurrency).toBe(1);
-  vi.stubEnv("SYNC_READ_CONCURRENCY", "2");
-  expect(loadConfig()).toMatchObject({ concurrency: 1, readConcurrency: 2 });
+  vi.stubEnv("SYNC_READ_CONCURRENCY", "3");
+  vi.stubEnv("CIGAM_REQUIRE_RECEIPT_ATTACHMENT", "false");
+  expect(loadConfig()).toMatchObject({ concurrency: 1, readConcurrency: 3, requireReceiptAttachment: false });
 });

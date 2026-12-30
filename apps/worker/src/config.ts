@@ -1,5 +1,7 @@
 import path from "node:path";
 
+export const DEFAULT_READ_CONCURRENCY = 2;
+
 function required(name: string): string {
   const value = process.env[name];
   if (!value) throw new Error(`Variável obrigatória ausente: ${name}`);
@@ -17,7 +19,6 @@ function integer(name: string, fallback: number, min: number, max: number) {
 export function loadConfig() {
   const syncMode = process.env.SYNC_MODE ?? (process.env.SYNC_ENABLED === "true" ? "write" : "disabled");
   const enabled = syncMode !== "disabled";
-  const concurrency = integer("SYNC_CONCURRENCY", 4, 1, 100);
   return {
     enabled,
     requireReceiptAttachment: process.env.CIGAM_REQUIRE_RECEIPT_ATTACHMENT !== "false",
@@ -26,8 +27,8 @@ export function loadConfig() {
     intervalMs: integer("SYNC_INTERVAL_SECONDS", 300, 1, 2147483) * 1_000,
     timeoutMs: integer("HTTP_TIMEOUT_MS", 30_000, 1, 2147483647),
     maxRetries: integer("MAX_RETRIES", 5, 0, 100),
-    concurrency,
-    readConcurrency: integer("SYNC_READ_CONCURRENCY", Math.min(concurrency, 4), 1, 4),
+    concurrency: integer("SYNC_CONCURRENCY", 4, 1, 100),
+    readConcurrency: integer("SYNC_READ_CONCURRENCY", DEFAULT_READ_CONCURRENCY, 1, 4),
     deliveryLookbackDays: integer("DELIVERY_LOOKBACK_DAYS", 4, 1, Number.MAX_SAFE_INTEGER),
     logRetentionDays: integer("LOG_RETENTION_DAYS", 180, 0, 100_000),
     routeAllowlist: [...new Set((process.env.SYNC_ROUTE_IDS ?? "").split(",").map((value) => value.trim()).filter(Boolean))],

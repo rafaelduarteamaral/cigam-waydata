@@ -6,6 +6,7 @@ import { cleanErrorText, explainFailure, mapLimited } from "@cigam-waydata/share
 import { cigamRouteSchema, mapIntegraWayDeliveries, routingClientCodes, sanitizeValue, shouldCreateDeliveryFollowUp, toAsmxDate, uniqueRouteName, wayDataClientSchema, wayDataRoutingSchema, type CigamRoute, type DeliveryResult, type LogEvent, type ReprocessRequest, type WayDataClient as WayDataClientPayload } from "@cigam-waydata/shared";
 import { WayDataClient } from "@cigam-waydata/waydata-client";
 import type { AlertNotifier } from "@cigam-waydata/notifications";
+import { DEFAULT_READ_CONCURRENCY } from "./config";
 
 export interface WorkerDependencies {
   store: JsonlStore;
@@ -164,7 +165,7 @@ export class IntegrationWorker {
     }
     return this.filterRoutes(await this.dependencies.cigam!.listPendingRoutes(undefined, {
       deferDrivers: true,
-      concurrency: this.dependencies.readConcurrency ?? this.dependencies.concurrency ?? 4,
+      concurrency: this.dependencies.readConcurrency ?? DEFAULT_READ_CONCURRENCY,
       onPageLimit: async (last, declared) => this.log({ correlationId: `PAGES:${this.cycleId}`, status: "ERROR",
         message: `O CIGAM informou ${declared} páginas de cargas. A consulta foi limitada à página ${last}. As páginas seguintes ficaram fora deste ciclo.`,
         guidance: "Confira CIGAM_MAX_PAGES e o período de busca no serviço antes de ampliar o limite." }),
